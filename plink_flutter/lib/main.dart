@@ -21,8 +21,8 @@ Future<void> main() async {
     settings: DeviceSyncSettingsStore(supportDir.path),
   );
   runApp(PlinkApp(store: store, sync: sync));
-  // Pins saved from other apps' share sheets: the iOS share extension's
-  // inbox, and Android share intents.
+  // Pins saved from other apps' share sheets: the iOS and macOS share
+  // extensions' inbox, and Android share intents.
   unawaited(ShareInbox(store).start());
   unawaited(AndroidShares(store, onSaved: _offerBoard).start());
   // In the background: the app works from its local copy while offline.

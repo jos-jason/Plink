@@ -107,4 +107,16 @@ void main() {
     );
     expect(saved['version'], 2);
   });
+
+  test('overlapping saves leave a valid, current library file', () async {
+    final store = await LibraryStore.open(dir.path);
+    final saves = <Future<void>>[];
+    for (var i = 0; i < 40; i++) {
+      store.addPin(Pin(urlString: 'https://e.com/$i', metadataFetched: true));
+      saves.add(store.save());
+    }
+    await Future.wait(saves);
+    final reopened = await LibraryStore.open(dir.path);
+    expect(reopened.pins, hasLength(40));
+  });
 }

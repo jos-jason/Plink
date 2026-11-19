@@ -12,7 +12,7 @@ import '../models/board.dart';
 import '../models/pin.dart';
 import 'library_store.dart';
 
-/// The app's side of the iOS share extension ("Save to Plink").
+/// The app's side of the iOS and macOS share extensions ("Save to Plink").
 ///
 /// Both live in the `group.Babymechanical.Plink` App Group. The app keeps
 /// `share/boards.json` current so the extension can offer boards, and the
@@ -20,7 +20,7 @@ import 'library_store.dart';
 /// app turns into pins on launch and whenever it returns to the foreground.
 class ShareInbox {
   ShareInbox(this.store, {Future<String?> Function()? containerPath})
-    : _containerPath = containerPath ?? _iosAppGroupPath;
+    : _containerPath = containerPath ?? _appGroupPath;
 
   final LibraryStore store;
   final Future<String?> Function() _containerPath;
@@ -32,8 +32,8 @@ class ShareInbox {
 
   static const _channel = MethodChannel('plink/app_group');
 
-  static Future<String?> _iosAppGroupPath() async {
-    if (kIsWeb || !Platform.isIOS) return null;
+  static Future<String?> _appGroupPath() async {
+    if (kIsWeb || !(Platform.isIOS || Platform.isMacOS)) return null;
     try {
       return await _channel.invokeMethod<String>('containerPath');
     } on PlatformException {
@@ -73,8 +73,29 @@ class ShareInbox {
     return _symbolFor[key] ?? key;
   }
 
+  Future<void>? _writing;
+  bool _writeAgain = false;
+
   /// Writes the board list the extension shows, when it has changed.
-  Future<void> writeBoards() async {
+  /// Writes run one at a time: changes that arrive mid-write (a sync pull
+  /// changes boards many times in a row) are folded into one more write,
+  /// so two writes never interleave in the same file.
+  Future<void> writeBoards() {
+    if (_writing != null) {
+      _writeAgain = true;
+      return _writing!;
+    }
+    return _writing = _writeUntilCurrent().whenComplete(() => _writing = null);
+  }
+
+  Future<void> _writeUntilCurrent() async {
+    do {
+      _writeAgain = false;
+      await _writeBoardsOnce();
+    } while (_writeAgain);
+  }
+
+  Future<void> _writeBoardsOnce() async {
     final folder = _folder;
     if (folder == null) return;
     final json = jsonEncode({

@@ -81,4 +81,21 @@ void main() {
     );
     expect(AndroidShares.firstLink('no link here'), isNull);
   });
+
+  test('a burst of board changes leaves one valid, current snapshot', () async {
+    await inbox.start(listen: false);
+    // Like a sync pull: many changes, writes started without waiting.
+    final writes = <Future<void>>[];
+    for (var i = 0; i < 40; i++) {
+      store.createBoard('Board $i');
+      writes.add(inbox.writeBoards());
+    }
+    await Future.wait(writes);
+    await inbox.writeBoards();
+    final json = jsonDecode(
+      File('${dir.path}/group/share/boards.json').readAsStringSync(),
+    );
+    expect(json['boards'], hasLength(40));
+    expect(json['boards'].last['name'], 'Board 39');
+  });
 }

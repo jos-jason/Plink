@@ -376,9 +376,29 @@ class LibraryStore extends ChangeNotifier {
     _saveTimer = Timer(const Duration(milliseconds: 300), save);
   }
 
-  /// Writes the library atomically (temp file + rename).
-  Future<void> save() async {
+  Future<void>? _saving;
+  bool _saveAgain = false;
+
+  /// Writes the library atomically (temp file + rename). Saves run one at a
+  /// time; a save requested mid-write runs once more afterwards, so two
+  /// writes never interleave in the temp file.
+  Future<void> save() {
     _saveTimer?.cancel();
+    if (_saving != null) {
+      _saveAgain = true;
+      return _saving!;
+    }
+    return _saving = _saveUntilCurrent().whenComplete(() => _saving = null);
+  }
+
+  Future<void> _saveUntilCurrent() async {
+    do {
+      _saveAgain = false;
+      await _saveOnce();
+    } while (_saveAgain);
+  }
+
+  Future<void> _saveOnce() async {
     final json = jsonEncode({
       'version': _fileVersion,
       'boards': _boards.map((b) => b.toJson()).toList(),
