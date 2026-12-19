@@ -11,6 +11,7 @@ import '../models/pin.dart';
 import '../services/backup_service.dart';
 import '../services/image_storage.dart';
 import '../services/metadata_service.dart';
+import '../services/serial_writer.dart';
 
 /// A local edit to one pin or board, reported so sync can send it.
 typedef LibraryChange = ({
@@ -19,6 +20,23 @@ typedef LibraryChange = ({
   bool deleted,
   DateTime modified,
 });
+
+enum ReviewChoice { keep, archive, favorite }
+
+/// A pin's state from before a Review decision.
+class ReviewUndo {
+  const ReviewUndo._(
+    this.pinId,
+    this._isFavorite,
+    this._archivedAt,
+    this._reviewedAt,
+  );
+
+  final String pinId;
+  final bool _isFavorite;
+  final DateTime? _archivedAt;
+  final DateTime? _reviewedAt;
+}
 
 /// The whole library, held in memory and persisted as one JSON file.
 ///
@@ -76,7 +94,17 @@ class LibraryStore extends ChangeNotifier {
 
   MetadataService get metadata => _metadata;
 
-  /// All pins, newest first.
+  /// Pins in the library (not archived), newest first.
+  List<Pin> get activePins => pins.where((p) => !p.isArchived).toList();
+
+  List<Pin> get favoritePins => activePins.where((p) => p.isFavorite).toList();
+
+  /// Archived pins, most recently archived first.
+  List<Pin> get archivedPins =>
+      _pins.where((p) => p.isArchived).toList()
+        ..sort((a, b) => b.archivedAt!.compareTo(a.archivedAt!));
+
+  /// Every pin, archived ones included, newest first.
   List<Pin> get pins => List.unmodifiable(
     _pins.toList()..sort((a, b) => b.dateAdded.compareTo(a.dateAdded)),
   );
@@ -89,10 +117,18 @@ class LibraryStore extends ChangeNotifier {
 
   Pin? pinById(String id) => _pins.where((p) => p.id == id).firstOrNull;
 
-  /// Pins in a board, in the user's order.
+  /// A board's pins (not archived), in the user's order.
   List<Pin> pinsIn(Board board) =>
-      _pins.where((p) => p.boardIds.contains(board.id)).toList()
+      _pins
+          .where((p) => !p.isArchived && p.boardIds.contains(board.id))
+          .toList()
         ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+
+  /// The sort order that puts a new pin last in [board]. Counts archived
+  /// pins too, so one that comes back doesn't share a position.
+  int nextSortOrder(Board board) => _pins
+      .where((p) => p.boardIds.contains(board.id))
+      .fold(0, (next, p) => p.sortOrder >= next ? p.sortOrder + 1 : next);
 
   /// Cover: the most recently added pin in the board that has an image.
   Pin? coverPinFor(Board board) {
@@ -131,6 +167,74 @@ class LibraryStore extends ChangeNotifier {
   void setBoards(Pin pin, Set<String> boardIds) {
     pin.boardIds = boardIds.toList();
     updatePin(pin);
+  }
+
+  void setFavorite(Pin pin, bool favorite) {
+    pin.isFavorite = favorite;
+    updatePin(pin);
+  }
+
+  void setArchived(Pin pin, bool archived) {
+    pin.archivedAt = archived ? DateTime.now() : null;
+    updatePin(pin);
+  }
+
+  // MARK: Review
+
+  /// How old a save must be to come up in Review. Kept on this device.
+  int get reviewAfterDays => _reviewAfterDays;
+  int _reviewAfterDays = 30;
+
+  set reviewAfterDays(int days) {
+    _reviewAfterDays = days;
+    _changed();
+  }
+
+  /// Pins due for review, oldest first: in the library, not a favorite, and
+  /// not saved or reviewed within [reviewAfterDays].
+  List<Pin> reviewQueue({Board? board, DateTime? now}) {
+    final cutoff = (now ?? DateTime.now()).subtract(
+      Duration(days: _reviewAfterDays),
+    );
+    DateTime since(Pin p) => p.reviewedAt ?? p.dateAdded;
+    return (board == null ? activePins : pinsIn(board))
+        .where((p) => !p.isFavorite && !since(p).isAfter(cutoff))
+        .toList()
+      ..sort((a, b) => since(a).compareTo(since(b)));
+  }
+
+  /// Applies a Review decision and returns what undoes it.
+  ReviewUndo review(Pin pin, ReviewChoice choice) {
+    final undo = ReviewUndo._(
+      pin.id,
+      pin.isFavorite,
+      pin.archivedAt,
+      pin.reviewedAt,
+    );
+    final now = DateTime.now();
+    pin.reviewedAt = now;
+    switch (choice) {
+      case ReviewChoice.keep:
+        break;
+      case ReviewChoice.archive:
+        pin.archivedAt = now;
+      case ReviewChoice.favorite:
+        pin.isFavorite = true;
+    }
+    updatePin(pin);
+    return undo;
+  }
+
+  /// Puts a reviewed pin back as it was. False if it has since been deleted.
+  bool undoReview(ReviewUndo undo) {
+    final pin = pinById(undo.pinId);
+    if (pin == null) return false;
+    pin
+      ..isFavorite = undo._isFavorite
+      ..archivedAt = undo._archivedAt
+      ..reviewedAt = undo._reviewedAt;
+    updatePin(pin);
+    return true;
   }
 
   /// Moves [pin] to [newIndex] within [board]'s ordering.
@@ -358,6 +462,7 @@ class LibraryStore extends ChangeNotifier {
           jsonDecode(await _file.readAsString()) as Map<String, dynamic>;
       _boards.addAll((json['boards'] as List).map((b) => Board.fromJson(b)));
       _pins.addAll((json['pins'] as List).map((p) => Pin.fromJson(p)));
+      _reviewAfterDays = json['reviewAfterDays'] as int? ?? _reviewAfterDays;
       if ((json['version'] as int? ?? 1) < _fileVersion) {
         _upgradeFrom(json['version'] as int? ?? 1);
       }
@@ -376,31 +481,18 @@ class LibraryStore extends ChangeNotifier {
     _saveTimer = Timer(const Duration(milliseconds: 300), save);
   }
 
-  Future<void>? _saving;
-  bool _saveAgain = false;
+  late final _writer = SerialWriter(_saveOnce);
 
-  /// Writes the library atomically (temp file + rename). Saves run one at a
-  /// time; a save requested mid-write runs once more afterwards, so two
-  /// writes never interleave in the temp file.
+  /// Writes the library atomically (temp file + rename), one save at a time.
   Future<void> save() {
     _saveTimer?.cancel();
-    if (_saving != null) {
-      _saveAgain = true;
-      return _saving!;
-    }
-    return _saving = _saveUntilCurrent().whenComplete(() => _saving = null);
-  }
-
-  Future<void> _saveUntilCurrent() async {
-    do {
-      _saveAgain = false;
-      await _saveOnce();
-    } while (_saveAgain);
+    return _writer.run();
   }
 
   Future<void> _saveOnce() async {
     final json = jsonEncode({
       'version': _fileVersion,
+      'reviewAfterDays': _reviewAfterDays,
       'boards': _boards.map((b) => b.toJson()).toList(),
       'pins': _pins.map((p) => p.toJson()).toList(),
     });

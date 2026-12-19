@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import '../constants.dart';
 import '../models/board.dart';
 import '../models/pin.dart';
+import '../services/serial_writer.dart';
 import 'library_store.dart';
 
 /// The app's side of the iOS and macOS share extensions ("Save to Plink").
@@ -73,27 +74,11 @@ class ShareInbox {
     return _symbolFor[key] ?? key;
   }
 
-  Future<void>? _writing;
-  bool _writeAgain = false;
+  late final _writer = SerialWriter(_writeBoardsOnce);
 
-  /// Writes the board list the extension shows, when it has changed.
-  /// Writes run one at a time: changes that arrive mid-write (a sync pull
-  /// changes boards many times in a row) are folded into one more write,
-  /// so two writes never interleave in the same file.
-  Future<void> writeBoards() {
-    if (_writing != null) {
-      _writeAgain = true;
-      return _writing!;
-    }
-    return _writing = _writeUntilCurrent().whenComplete(() => _writing = null);
-  }
-
-  Future<void> _writeUntilCurrent() async {
-    do {
-      _writeAgain = false;
-      await _writeBoardsOnce();
-    } while (_writeAgain);
-  }
+  /// Writes the board list the extension shows, when it has changed. One
+  /// write at a time: a sync pull changes boards many times in a row.
+  Future<void> writeBoards() => _writer.run();
 
   Future<void> _writeBoardsOnce() async {
     final folder = _folder;
@@ -174,7 +159,7 @@ class ShareInbox {
       dateModified: when,
       sortOrder: boardIds.isEmpty
           ? 0
-          : store.pinsIn(store.boardById(boardIds.first)!).length,
+          : store.nextSortOrder(store.boardById(boardIds.first)!),
     );
   }
 

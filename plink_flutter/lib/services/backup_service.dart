@@ -41,6 +41,10 @@ abstract final class BackupService {
             'isCustomImage': p.isCustomImage,
             'notes': p.notes,
             'boardIDs': p.boardIds,
+            // Extra keys the Swift app ignores when importing.
+            if (p.isFavorite) 'isFavorite': true,
+            if (p.archivedAt != null) 'archivedAt': _isoDate(p.archivedAt!),
+            if (p.reviewedAt != null) 'reviewedAt': _isoDate(p.reviewedAt!),
           },
       ],
     };
@@ -77,10 +81,16 @@ abstract final class BackupService {
           isCustomImage: p['isCustomImage'] as bool? ?? false,
           notes: p['notes'] as String? ?? '',
           boardIds: (p['boardIDs'] as List? ?? []).cast<String>().toList(),
+          isFavorite: p['isFavorite'] as bool? ?? false,
+          archivedAt: _optionalDate(p['archivedAt']),
+          reviewedAt: _optionalDate(p['reviewedAt']),
         ),
     ];
     return (pins: pins, boards: boards);
   }
+
+  static DateTime? _optionalDate(Object? value) =>
+      value is String ? DateTime.tryParse(value)?.toLocal() : null;
 
   static String _isoDate(DateTime d) {
     final s = d.toUtc().toIso8601String();

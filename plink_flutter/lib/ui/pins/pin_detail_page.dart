@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import '../../constants.dart';
 import '../../data/library_store.dart';
 import '../../models/pin.dart';
+import '../../theme.dart';
 import '../boards/board_picker_dialog.dart';
 import '../widgets/common.dart';
 import '../widgets/board_glyph.dart';
@@ -109,6 +110,14 @@ class _PinDetailPageState extends State<PinDetailPage> {
                 child: CircularProgressIndicator(strokeWidth: 2),
               ),
             ),
+          IconButton(
+            tooltip: pin.isFavorite ? 'Unfavorite' : 'Favorite',
+            icon: Icon(
+              pin.isFavorite ? Icons.favorite : Icons.favorite_border,
+              color: pin.isFavorite ? plinkAccent : null,
+            ),
+            onPressed: () => store.setFavorite(pin, !pin.isFavorite),
+          ),
           Builder(
             builder: (buttonContext) => PopupMenuButton<void>(
               icon: const Icon(Icons.more_horiz),
@@ -136,6 +145,10 @@ class _PinDetailPageState extends State<PinDetailPage> {
                     origin: originRect(buttonContext),
                   ),
                   child: const Text('Share'),
+                ),
+                PopupMenuItem(
+                  onTap: () => toggleArchived(this.context, pin),
+                  child: Text(pin.isArchived ? 'Move to Library' : 'Archive'),
                 ),
                 const PopupMenuDivider(),
                 PopupMenuItem(

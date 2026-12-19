@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import '../data/library_store.dart';
 import '../models/board.dart';
 import '../models/pin.dart';
+import '../services/serial_writer.dart';
 
 /// Sync items: each pin is one item (its fields as data, its image as the
 /// blob, its favicon inline); each board is one more.
@@ -59,6 +60,14 @@ class DeviceSyncSettingsStore implements SyncSettingsStore {
   Future<void> write(String key, String? value) async {
     final values = await _load();
     value == null ? values.remove(key) : values[key] = value;
+    await _writer.run();
+  }
+
+  /// One write at a time: a burst of edits saves the sync state repeatedly.
+  late final _writer = SerialWriter(_writeFile);
+
+  Future<void> _writeFile() async {
+    final values = await _load();
     await _file.parent.create(recursive: true);
     final tmp = File('${_file.path}.tmp');
     await tmp.writeAsString(jsonEncode(values), flush: true);
@@ -132,6 +141,9 @@ class LibrarySyncSource extends SyncSource {
             'notes': pin.notes,
             'boardIds': pin.boardIds,
             'sortOrder': pin.sortOrder,
+            'isFavorite': pin.isFavorite,
+            'archivedAt': pin.archivedAt?.millisecondsSinceEpoch,
+            'reviewedAt': pin.reviewedAt?.millisecondsSinceEpoch,
             'isCustomImage': pin.isCustomImage,
             'metadataFetched': pin.metadataFetched,
             'imageAspectRatio': pin.imageAspectRatio,
@@ -188,6 +200,11 @@ class LibrarySyncSource extends SyncSource {
     final d = item.data!;
     final images = library.images;
     final favicon = d['favicon'] as String?;
+    // Plink before 1.2 doesn't send these, so a pin edited there arrives
+    // without them: keep what this device knows rather than clearing it.
+    final known = d.containsKey('isFavorite')
+        ? null
+        : library.pinById(item.key);
     final hasImage = item.blob != null && item.blob!.isNotEmpty;
     return Pin(
       id: item.key,
@@ -200,6 +217,9 @@ class LibrarySyncSource extends SyncSource {
       notes: d['notes'] as String? ?? '',
       boardIds: (d['boardIds'] as List? ?? []).cast<String>().toList(),
       sortOrder: (d['sortOrder'] as num?)?.toInt() ?? 0,
+      isFavorite: known?.isFavorite ?? d['isFavorite'] as bool? ?? false,
+      archivedAt: known?.archivedAt ?? _optionalDate(d['archivedAt']),
+      reviewedAt: known?.reviewedAt ?? _optionalDate(d['reviewedAt']),
       isCustomImage: d['isCustomImage'] as bool? ?? false,
       metadataFetched: d['metadataFetched'] as bool? ?? false,
       imageAspectRatio: (d['imageAspectRatio'] as num?)?.toDouble() ?? 1.5,
@@ -211,6 +231,9 @@ class LibrarySyncSource extends SyncSource {
           : await images.writeFile(base64Decode(favicon), item.key, 'favicon'),
     );
   }
+
+  static DateTime? _optionalDate(Object? ms) =>
+      ms is num ? DateTime.fromMillisecondsSinceEpoch(ms.toInt()) : null;
 
   static DateTime _date(Object? ms) => ms is num
       ? DateTime.fromMillisecondsSinceEpoch(ms.toInt())
@@ -241,6 +264,12 @@ class LibrarySyncSource extends SyncSource {
       data['isCustomImage'] = loser.data!['isCustomImage'];
     }
     data['favicon'] ??= loser.data!['favicon'];
+    if (!data.containsKey('isFavorite')) {
+      // The newer edit came from a Plink without these; see _pinFrom.
+      for (final key in ['isFavorite', 'archivedAt', 'reviewedAt']) {
+        if (loser.data!.containsKey(key)) data[key] = loser.data![key];
+      }
+    }
     return SyncItem(
       kind: pinKind,
       key: winner.key,

@@ -19,6 +19,9 @@ class Pin {
     this.notes = '',
     this.imageAspectRatio = 1.5,
     this.sortOrder = 0,
+    this.isFavorite = false,
+    this.archivedAt,
+    this.reviewedAt,
   }) : id = id ?? const Uuid().v4().toUpperCase(),
        dateAdded = dateAdded ?? DateTime.now(),
        dateModified = dateModified ?? DateTime.now(),
@@ -54,6 +57,17 @@ class Pin {
   /// User-defined sort order within a board
   int sortOrder;
 
+  bool isFavorite;
+
+  /// When the pin was archived; null while it's in the library. Archived
+  /// pins keep their boards but only show in the Archive.
+  DateTime? archivedAt;
+
+  /// When the pin was last decided on in Review.
+  DateTime? reviewedAt;
+
+  bool get isArchived => archivedAt != null;
+
   Uri? get url => Uri.tryParse(urlString);
 
   Map<String, dynamic> toJson() => {
@@ -72,6 +86,9 @@ class Pin {
     'notes': notes,
     'imageAspectRatio': imageAspectRatio,
     'sortOrder': sortOrder,
+    'isFavorite': isFavorite,
+    'archivedAt': archivedAt?.toUtc().toIso8601String(),
+    'reviewedAt': reviewedAt?.toUtc().toIso8601String(),
   };
 
   factory Pin.fromJson(Map<String, dynamic> json) => Pin(
@@ -90,5 +107,11 @@ class Pin {
     notes: json['notes'] as String? ?? '',
     imageAspectRatio: (json['imageAspectRatio'] as num?)?.toDouble() ?? 1.5,
     sortOrder: json['sortOrder'] as int? ?? 0,
+    isFavorite: json['isFavorite'] as bool? ?? false,
+    archivedAt: _optionalDate(json['archivedAt']),
+    reviewedAt: _optionalDate(json['reviewedAt']),
   );
+
+  static DateTime? _optionalDate(Object? value) =>
+      value is String ? DateTime.tryParse(value)?.toLocal() : null;
 }

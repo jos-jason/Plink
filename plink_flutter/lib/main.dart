@@ -40,6 +40,7 @@ void _offerBoard(Pin pin) {
       SnackBar(
         content: const Text('Saved to Plink'),
         behavior: SnackBarBehavior.floating,
+        persist: false,
         action: SnackBarAction(
           label: 'Add to Board',
           onPressed: () {

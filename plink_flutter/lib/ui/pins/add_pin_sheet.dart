@@ -112,7 +112,7 @@ class _AddPinSheetState extends State<AddPinSheet> {
       pageDescription: meta?.description ?? '',
       domain: meta?.domain ?? Uri.parse(normalized).displayDomain,
       boardIds: [?widget.board?.id],
-      sortOrder: widget.board == null ? 0 : store.pinsIn(widget.board!).length,
+      sortOrder: widget.board == null ? 0 : store.nextSortOrder(widget.board!),
     );
 
     if (meta != null) {

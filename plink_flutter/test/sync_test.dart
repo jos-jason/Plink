@@ -166,6 +166,30 @@ void main() {
     }
   });
 
+  test('favorite, archive and review state follow', () async {
+    final a = await Device.start('A', user: 'alice');
+    final b = await Device.start('B', user: 'alice');
+    a.store.addPin(newPin('Fav'));
+    a.store.addPin(newPin('Old'));
+    await a.syncNow();
+    await later();
+    a.store.review(a.titled('Fav'), ReviewChoice.favorite);
+    a.store.review(a.titled('Old'), ReviewChoice.archive);
+    await a.syncNow();
+    await b.syncNow();
+    expect(b.titled('Fav').isFavorite, isTrue);
+    expect(b.titled('Fav').reviewedAt, isNotNull);
+    expect(b.store.archivedPins.single.title, 'Old');
+
+    await later();
+    b.store.setFavorite(b.titled('Fav'), false);
+    b.store.setArchived(b.titled('Old'), false);
+    await b.syncNow();
+    await a.syncNow();
+    expect(a.titled('Fav').isFavorite, isFalse);
+    expect(a.store.archivedPins, isEmpty);
+  });
+
   test('accounts are kept apart', () async {
     final a = await Device.start('A', user: 'alice');
     a.store.addPin(newPin('Private'));
@@ -184,6 +208,44 @@ void main() {
   });
 
   group('fake server only', skip: realUrl != null, () {
+    /// Rewrites the only row as a Plink from before 1.2 would.
+    void oldPlinkEdits(String title) {
+      final row = server.records.values.single;
+      final data = {...row['data'] as Map<String, dynamic>}
+        ..removeWhere(
+          (k, _) =>
+              const {'isFavorite', 'archivedAt', 'reviewedAt'}.contains(k),
+        )
+        ..['title'] = title;
+      row
+        ..['data'] = data
+        ..['modified'] = DateTime.now().millisecondsSinceEpoch
+        ..['updated'] = '2026-11-15 00:00:00.000Z';
+    }
+
+    test('an edit from an older Plink keeps favorite and archive', () async {
+      final a = await Device.start('A', user: 'alice');
+      a.store.addPin(newPin('Pin')..isFavorite = true);
+      a.store.setArchived(a.titled('Pin'), true);
+      await a.syncNow();
+      await later();
+      oldPlinkEdits('Renamed');
+      await a.syncNow();
+      expect(a.titled('Renamed').isFavorite, isTrue);
+      expect(a.titled('Renamed').isArchived, isTrue);
+    });
+
+    test('a conflict with an older Plink keeps favorite too', () async {
+      final a = await Device.start('A', user: 'alice');
+      a.store.addPin(newPin('Pin'));
+      await a.syncNow();
+      a.store.setFavorite(a.titled('Pin'), true);
+      await later();
+      oldPlinkEdits('Renamed');
+      await a.syncNow();
+      expect(a.titled('Renamed').isFavorite, isTrue);
+    });
+
     test('a timed-out first request is retried', () async {
       final a = await Device.start('A', user: 'alice');
       a.store.addPin(newPin('Retry'));
@@ -209,4 +271,21 @@ void main() {
       expect(a.sync.status, SyncStatus.error);
     });
   });
+
+  test(
+    'a burst of sync-state writes leaves a readable settings file',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('plink_settings');
+      _dirs.add(dir);
+      final settings = DeviceSyncSettingsStore(dir.path);
+      await settings.write('sync.url', 'https://nas.test');
+      await Future.wait([
+        for (var i = 0; i < 40; i++)
+          settings.write('sync.state', '$i' * (1 + (i * 37) % 400)),
+      ]);
+      final reopened = DeviceSyncSettingsStore(dir.path);
+      expect(await reopened.read('sync.url'), 'https://nas.test');
+      expect(await reopened.read('sync.state'), '39' * (1 + (39 * 37) % 400));
+    },
+  );
 }

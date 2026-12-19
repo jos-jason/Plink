@@ -8,6 +8,7 @@ import '../theme.dart';
 import 'boards/board_editor_dialog.dart';
 import 'boards/board_grid_page.dart';
 import 'pins/pin_grid_page.dart';
+import 'review/review_page.dart';
 import 'settings/settings_page.dart';
 import 'widgets/board_glyph.dart';
 
@@ -42,7 +43,11 @@ class _TabShellState extends State<_TabShell> {
     return Scaffold(
       body: IndexedStack(
         index: _index,
-        children: const [PinGridPage(), BoardGridPage(), SettingsPage()],
+        children: const [
+          PinGridPage(showFilters: true),
+          BoardGridPage(),
+          SettingsPage(),
+        ],
       ),
       bottomNavigationBar: DecoratedBox(
         decoration: BoxDecoration(
@@ -74,8 +79,9 @@ sealed class _Destination {
   const _Destination();
 }
 
-class _AllPins extends _Destination {
-  const _AllPins();
+class _Pins extends _Destination {
+  const _Pins(this.filter);
+  final PinFilter filter;
 }
 
 class _BoardDest extends _Destination {
@@ -95,7 +101,8 @@ class _SidebarShell extends StatefulWidget {
 }
 
 class _SidebarShellState extends State<_SidebarShell> {
-  _Destination _selected = const _AllPins();
+  static const _allPins = _Pins(PinFilter.all);
+  _Destination _selected = _allPins;
 
   @override
   Widget build(BuildContext context) {
@@ -104,8 +111,8 @@ class _SidebarShellState extends State<_SidebarShell> {
 
     Widget content;
     switch (_selected) {
-      case _AllPins():
-        content = const PinGridPage();
+      case _Pins(:final filter):
+        content = PinGridPage(key: ValueKey(filter), filter: filter);
       case _BoardDest(:final boardId):
         final board = store.boardById(boardId);
         content = board == null
@@ -137,11 +144,20 @@ class _SidebarShellState extends State<_SidebarShell> {
                         style: theme.textTheme.headlineMedium,
                       ),
                     ),
+                    for (final filter in PinFilter.values)
+                      _SidebarTile(
+                        icon: filter.icon,
+                        label: filter.title,
+                        selected: switch (_selected) {
+                          _Pins(filter: final f) => f == filter,
+                          _ => false,
+                        },
+                        onTap: () => setState(() => _selected = _Pins(filter)),
+                      ),
                     _SidebarTile(
-                      icon: Icons.push_pin,
-                      label: 'All Pins',
-                      selected: _selected is _AllPins,
-                      onTap: () => setState(() => _selected = const _AllPins()),
+                      icon: Icons.style,
+                      label: 'Review',
+                      onTap: () => openReview(context),
                     ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(20, 20, 20, 6),
@@ -167,7 +183,7 @@ class _SidebarShellState extends State<_SidebarShell> {
                           PopupMenuItem(
                             onTap: () {
                               if (isBoard(board.id)) {
-                                _selected = const _AllPins();
+                                _selected = _allPins;
                               }
                               confirmDeleteBoard(context, board);
                             },

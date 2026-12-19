@@ -83,6 +83,15 @@ class _PinCardState extends State<PinCard> {
       );
     }
 
+    if (media != null && pin.isFavorite) {
+      media = Stack(
+        children: [
+          media,
+          const Positioned(top: 8, right: 8, child: _FavoriteBadge()),
+        ],
+      );
+    }
+
     return PlinkCard(
       onTap: widget.onTap,
       child: Column(
@@ -125,4 +134,22 @@ class _PinCardState extends State<PinCard> {
       ),
     );
   }
+}
+
+class _FavoriteBadge extends StatelessWidget {
+  const _FavoriteBadge();
+
+  @override
+  Widget build(BuildContext context) => const DecoratedBox(
+    decoration: BoxDecoration(color: Colors.black45, shape: BoxShape.circle),
+    child: Padding(
+      padding: EdgeInsets.all(6),
+      child: Icon(
+        Icons.favorite,
+        size: 14,
+        color: Colors.white,
+        semanticLabel: 'Favorite',
+      ),
+    ),
+  );
 }

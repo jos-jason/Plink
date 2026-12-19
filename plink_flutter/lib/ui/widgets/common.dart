@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../constants.dart';
 import '../../data/library_store.dart';
+import '../../models/pin.dart';
 import '../../theme.dart';
 
 /// A stored image from PinImages/, by filename.
@@ -435,4 +436,28 @@ class GroupedRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Archives [pin] (or brings it back), with an Undo in the message since
+/// the pin leaves the list it was in.
+void toggleArchived(BuildContext context, Pin pin) {
+  final store = context.read<LibraryStore>();
+  final archiving = !pin.isArchived;
+  store.setArchived(pin, archiving);
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        content: Text(archiving ? 'Archived' : 'Moved to library'),
+        behavior: SnackBarBehavior.floating,
+        persist: false,
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () {
+            final current = store.pinById(pin.id);
+            if (current != null) store.setArchived(current, !archiving);
+          },
+        ),
+      ),
+    );
 }

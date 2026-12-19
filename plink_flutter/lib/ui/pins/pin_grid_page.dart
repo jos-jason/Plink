@@ -8,17 +8,40 @@ import '../../models/board.dart';
 import '../../models/pin.dart';
 import '../../theme.dart';
 import '../boards/board_picker_dialog.dart';
+import '../review/review_page.dart';
 import '../settings/sync_page.dart';
 import '../widgets/common.dart';
 import 'add_pin_sheet.dart';
 import 'pin_card.dart';
 import 'pin_detail_page.dart';
 
-/// Masonry grid of pins: every pin, or one board's pins when [board] is set.
+enum PinFilter {
+  all('All Pins', 'All', Icons.push_pin),
+  favorites('Favorites', 'Favorites', Icons.favorite),
+  archive('Archive', 'Archive', Icons.archive);
+
+  const PinFilter(this.title, this.label, this.icon);
+
+  final String title;
+  final String label;
+  final IconData icon;
+}
+
+/// Masonry grid of pins: the library, favorites or archive, or one board's
+/// pins when [board] is set.
 class PinGridPage extends StatefulWidget {
-  const PinGridPage({super.key, this.board});
+  const PinGridPage({
+    super.key,
+    this.board,
+    this.filter = PinFilter.all,
+    this.showFilters = false,
+  });
 
   final Board? board;
+  final PinFilter filter;
+
+  /// Shows chips to switch filter, where there's no sidebar to do it.
+  final bool showFilters;
 
   @override
   State<PinGridPage> createState() => _PinGridPageState();
@@ -28,6 +51,7 @@ class _PinGridPageState extends State<PinGridPage> {
   final _searchController = TextEditingController();
   String _query = '';
   bool _reordering = false;
+  late PinFilter _filter = widget.filter;
 
   @override
   void dispose() {
@@ -37,7 +61,13 @@ class _PinGridPageState extends State<PinGridPage> {
 
   List<Pin> _filtered(LibraryStore store) {
     final board = widget.board;
-    var pins = board == null ? store.pins : store.pinsIn(board);
+    var pins = board != null
+        ? store.pinsIn(board)
+        : switch (_filter) {
+            PinFilter.all => store.activePins,
+            PinFilter.favorites => store.favoritePins,
+            PinFilter.archive => store.archivedPins,
+          };
     if (_query.isNotEmpty) {
       final q = _query.toLowerCase();
       pins = pins
@@ -65,7 +95,7 @@ class _PinGridPageState extends State<PinGridPage> {
     final p = PlinkPalette.of(context);
 
     return LargeTitlePage(
-      title: board?.name ?? 'All Pins',
+      title: board?.name ?? _filter.title,
       actions: [
         if (canReorder)
           _reordering
@@ -81,6 +111,12 @@ class _PinGridPageState extends State<PinGridPage> {
                   icon: const Icon(Icons.swap_vert),
                   onPressed: () => setState(() => _reordering = true),
                 ),
+        if (board != null || _filter == PinFilter.all)
+          IconButton(
+            tooltip: 'Review old saves',
+            icon: const Icon(Icons.style_outlined),
+            onPressed: () => openReview(context, board: board),
+          ),
         if (board == null) const SyncButton(),
         IconButton(
           tooltip: 'Add Pin',
@@ -90,24 +126,44 @@ class _PinGridPageState extends State<PinGridPage> {
       ],
       header: Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-        child: SearchBar(
-          controller: _searchController,
-          hintText: 'Search pins',
-          leading: Icon(Icons.search, color: p.secondaryLabel),
-          trailing: [
-            if (_query.isNotEmpty)
-              IconButton(
-                icon: Icon(Icons.cancel, color: p.secondaryLabel, size: 18),
-                onPressed: () => setState(() {
-                  _searchController.clear();
-                  _query = '';
-                }),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SearchBar(
+              controller: _searchController,
+              hintText: 'Search pins',
+              leading: Icon(Icons.search, color: p.secondaryLabel),
+              trailing: [
+                if (_query.isNotEmpty)
+                  IconButton(
+                    icon: Icon(Icons.cancel, color: p.secondaryLabel, size: 18),
+                    onPressed: () => setState(() {
+                      _searchController.clear();
+                      _query = '';
+                    }),
+                  ),
+              ],
+              onChanged: (v) => setState(() {
+                _query = v.trim();
+                _reordering = false;
+              }),
+            ),
+            if (widget.showFilters)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final filter in PinFilter.values)
+                      _FilterChip(
+                        filter: filter,
+                        selected: filter == _filter,
+                        onTap: () => setState(() => _filter = filter),
+                      ),
+                  ],
+                ),
               ),
           ],
-          onChanged: (v) => setState(() {
-            _query = v.trim();
-            _reordering = false;
-          }),
         ),
       ),
       slivers: _body(store, pins),
@@ -122,6 +178,18 @@ class _PinGridPageState extends State<PinGridPage> {
           icon: Icons.search,
           title: 'No Results',
           subtitle: 'No pins match "$_query".',
+        );
+      } else if (widget.board == null && _filter == PinFilter.favorites) {
+        empty = const EmptyState(
+          icon: Icons.favorite,
+          title: 'No Favorites',
+          subtitle: 'Favorite a pin from its menu, or swipe up in Review.',
+        );
+      } else if (widget.board == null && _filter == PinFilter.archive) {
+        empty = const EmptyState(
+          icon: Icons.archive,
+          title: 'Nothing Archived',
+          subtitle: 'Archived pins leave your library but are kept here.',
         );
       } else if (widget.board == null) {
         empty = EmptyState(
@@ -202,7 +270,8 @@ class _PinGridPageState extends State<PinGridPage> {
               final pin = pins[i];
               return ContextMenuRegion(
                 key: ValueKey(pin.id),
-                itemsBuilder: (menuContext) => pinMenuItems(menuContext, pin),
+                itemsBuilder: (menuContext) =>
+                    pinMenuItems(menuContext, this.context, pin),
                 child: PinCard(
                   pin: pin,
                   onTap: () => Navigator.of(context).push(
@@ -220,8 +289,40 @@ class _PinGridPageState extends State<PinGridPage> {
   }
 }
 
+class _FilterChip extends StatelessWidget {
+  const _FilterChip({
+    required this.filter,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final PinFilter filter;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PlinkPalette.of(context);
+    final color = selected ? Colors.white : p.label;
+    return ChoiceChip(
+      selected: selected,
+      showCheckmark: false,
+      selectedColor: plinkAccent,
+      avatar: Icon(filter.icon, size: 16, color: color),
+      label: Text(filter.label),
+      labelStyle: Theme.of(context).textTheme.bodyMedium
+          ?.copyWith(fontSize: 14, color: color),
+      onSelected: (_) => onTap(),
+    );
+  }
+}
+
 /// Context-menu actions shared by the grid and detail page.
-List<PopupMenuEntry<void>> pinMenuItems(BuildContext context, Pin pin) {
+List<PopupMenuEntry<void>> pinMenuItems(
+  BuildContext context,
+  BuildContext page,
+  Pin pin,
+) {
   final store = context.read<LibraryStore>();
   final origin = originRect(context);
   PopupMenuItem<void> item(
@@ -256,6 +357,16 @@ List<PopupMenuEntry<void>> pinMenuItems(BuildContext context, Pin pin) {
       () => shareLink(context, pin.urlString, origin: origin),
     ),
     const PopupMenuDivider(),
+    item(
+      pin.isFavorite ? Icons.heart_broken_outlined : Icons.favorite_border,
+      pin.isFavorite ? 'Unfavorite' : 'Favorite',
+      () => store.setFavorite(pin, !pin.isFavorite),
+    ),
+    item(
+      pin.isArchived ? Icons.unarchive_outlined : Icons.archive_outlined,
+      pin.isArchived ? 'Move to Library' : 'Archive',
+      () => toggleArchived(page, pin),
+    ),
     item(
       Icons.create_new_folder_outlined,
       'Add to Board',
