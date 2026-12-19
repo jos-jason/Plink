@@ -6,9 +6,11 @@ import '../../constants.dart';
 import '../../data/library_store.dart';
 import '../../models/board.dart';
 import '../../models/pin.dart';
+import '../../services/pin_search.dart';
 import '../../theme.dart';
 import '../boards/board_picker_dialog.dart';
 import '../review/review_page.dart';
+import '../settings/sync_banner.dart';
 import '../settings/sync_page.dart';
 import '../widgets/common.dart';
 import 'add_pin_sheet.dart';
@@ -68,20 +70,18 @@ class _PinGridPageState extends State<PinGridPage> {
             PinFilter.favorites => store.favoritePins,
             PinFilter.archive => store.archivedPins,
           };
-    if (_query.isNotEmpty) {
-      final q = _query.toLowerCase();
-      pins = pins
-          .where(
-            (p) =>
-                p.title.toLowerCase().contains(q) ||
-                p.domain.toLowerCase().contains(q) ||
-                p.urlString.toLowerCase().contains(q) ||
-                p.notes.toLowerCase().contains(q),
-          )
-          .toList();
-    }
+    if (_query.isNotEmpty) pins = _search(store, pins);
     return pins;
   }
+
+  List<Pin> _search(LibraryStore store, List<Pin> pins) =>
+      searchPins(pins, _query, boardName: (id) => store.boardById(id)?.name);
+
+  /// Archived pins a library search would also have found.
+  int _archiveMatches(LibraryStore store) =>
+      widget.board != null || _filter != PinFilter.all || _query.isEmpty
+      ? 0
+      : _search(store, store.archivedPins).length;
 
   void _addPin() =>
       showAdaptiveSheet(context, (_) => AddPinSheet(board: widget.board));
@@ -166,7 +166,24 @@ class _PinGridPageState extends State<PinGridPage> {
           ],
         ),
       ),
-      slivers: _body(store, pins),
+      slivers: [
+        if (board == null) const SliverToBoxAdapter(child: SyncBanner()),
+        if (_archiveMatches(store) case final n when n > 0)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  icon: const Icon(Icons.archive_outlined, size: 18),
+                  label: Text('$n more in Archive'),
+                  onPressed: () => setState(() => _filter = PinFilter.archive),
+                ),
+              ),
+            ),
+          ),
+        ..._body(store, pins),
+      ],
     );
   }
 

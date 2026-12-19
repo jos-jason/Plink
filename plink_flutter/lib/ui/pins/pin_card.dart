@@ -68,6 +68,17 @@ class _PinCardState extends State<PinCard> {
           ),
         ),
       );
+    } else if (!pin.metadataFetched &&
+        !context.read<LibraryStore>().isFetching(pin)) {
+      // Not found yet, and not looking right now: offline, or the site
+      // wouldn't say. It's tried again later.
+      media = AspectRatio(
+        aspectRatio: 1.5,
+        child: ColoredBox(
+          color: placeholderColor,
+          child: Icon(Icons.link, size: 32, color: palette.tertiaryLabel),
+        ),
+      );
     } else if (!pin.metadataFetched) {
       media = AspectRatio(
         aspectRatio: 1.5,

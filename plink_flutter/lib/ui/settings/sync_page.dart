@@ -182,7 +182,9 @@ class _SyncPageState extends State<SyncPage> {
     final last = sync.lastSynced;
     final when = last == null
         ? 'Not yet'
-        : TimeOfDay.fromDateTime(last).format(context);
+        : DateUtils.isSameDay(last, DateTime.now())
+        ? TimeOfDay.fromDateTime(last).format(context)
+        : MaterialLocalizations.of(context).formatMediumDate(last);
     final state = switch (sync.status) {
       SyncStatus.syncing => 'Syncing…',
       SyncStatus.offline => 'Offline',

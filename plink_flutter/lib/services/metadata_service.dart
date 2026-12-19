@@ -6,6 +6,8 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 
 import '../constants.dart';
+import 'share_card.dart';
+import 'system_preview.dart';
 
 class PinMetadata {
   const PinMetadata({
@@ -31,10 +33,25 @@ class PinMetadata {
   final Uint8List? faviconData;
 }
 
-/// Replaces the Swift app's LinkPresentation-based fetcher with plain HTML
-/// parsing, which works the same on every platform.
+/// The page is gone or refuses for good (404 and the like).
+class PageGoneException implements Exception {
+  PageGoneException(this.statusCode);
+  final int statusCode;
+  @override
+  String toString() => 'PageGoneException($statusCode)';
+}
+
+/// The site answered with a robot check or a "try later" instead of the
+/// page. Plink doesn't try to get past those; the pin can be tried again.
+class PageRefusedException implements Exception {}
+
+/// Reads a page's HTML, which works the same on every platform. Where that
+/// finds no picture, iOS and macOS also ask the system for a link preview.
 class MetadataService {
-  MetadataService({http.Client? client}) : _client = client ?? http.Client();
+  MetadataService({http.Client? client, this.preview = const SystemPreview()})
+    : _client = client ?? http.Client();
+
+  final SystemPreview preview;
 
   final http.Client _client;
 
@@ -48,15 +65,79 @@ class MetadataService {
 
   static const _timeout = Duration(seconds: 15);
 
-  Future<PinMetadata> fetchMetadata(Uri url) async {
+  /// Title, description and pictures for [url]. [background] asks for the
+  /// system preview first, which is one quiet request, and never uses a
+  /// metered connection.
+  Future<PinMetadata> fetchMetadata(Uri url, {bool background = false}) async {
+    if (background && preview.isAvailable) {
+      final quick = await _fromPreview(url, background: true);
+      if (quick?.imageData != null) return quick!;
+    }
+    PinMetadata? page;
+    Object? failure;
+    try {
+      page = await _fromPage(url);
+    } catch (e) {
+      failure = e;
+    }
+    if (page?.imageData != null || background || !preview.isAvailable) {
+      return page ?? (throw failure!);
+    }
+    final found = await _fromPreview(url);
+    if (found == null) return page ?? (throw failure!);
+    if (page == null) return found;
+    return PinMetadata(
+      title: page.title.isEmpty ? found.title : page.title,
+      description: page.description,
+      domain: page.domain,
+      imageData: found.imageData,
+      availableImageUrls: page.availableImageUrls,
+      faviconData: page.faviconData ?? found.faviconData,
+    );
+  }
+
+  Future<PinMetadata?> _fromPreview(Uri url, {bool background = false}) async {
+    final found = await preview.fetch(url, background: background);
+    if (found == null || isRefusalTitle(found.title)) return null;
+    final image = found.image;
+    return PinMetadata(
+      title: _collapseWhitespace(found.title),
+      domain: url.displayDomain,
+      imageData: image == null ? null : await withoutShareCard(url, image),
+      faviconData: found.icon,
+    );
+  }
+
+  /// Titles of robot checks and blank shop fronts, never of a saved page.
+  static bool isRefusalTitle(String title) => const {
+    'amazon',
+    'amazon.com',
+    'amazon.com. spend less. smile more.',
+    'etsy.com',
+    'just a moment...',
+    'verifying your connection...',
+    'robot or human?',
+    'robot check',
+    'access denied',
+    'attention required! | cloudflare',
+    'sorry! something went wrong!',
+  }.contains(title.trim().toLowerCase());
+
+  Future<PinMetadata> _fromPage(Uri url) async {
     final response = await _client
         .get(url, headers: _headers)
         .timeout(_timeout);
-    if (response.statusCode >= 400) {
-      throw http.ClientException('HTTP ${response.statusCode}', url);
+    final status = response.statusCode;
+    if (const {401, 403, 408, 425, 429}.contains(status) || status >= 500) {
+      throw PageRefusedException();
     }
+    if (status >= 400) throw PageGoneException(status);
     final document = html_parser.parse(_decodeBody(response));
     final parsed = parsePage(document, url);
+    // The shop's own home page really is called that.
+    if (url.path.length > 1 && isRefusalTitle(parsed.title)) {
+      throw PageRefusedException();
+    }
 
     Uint8List? imageData;
     if (parsed.primaryImage != null) {

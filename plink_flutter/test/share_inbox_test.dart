@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:plink/data/library_store.dart';
 import 'package:plink/data/share_inbox.dart';
 
@@ -63,6 +64,48 @@ void main() {
       expect(Directory('${dir.path}/group/share/inbox').listSync(), isEmpty);
     },
   );
+
+  test('a link shared twice stays one pin, filed under both boards', () async {
+    final a = store.createBoard('A'), b = store.createBoard('B');
+    final told = <int>[];
+    inbox = ShareInbox(
+      store,
+      containerPath: () async => '${dir.path}/group',
+      onAlreadySaved: (pins) => told.add(pins.length),
+    );
+    share('1', {
+      'url': 'https://example.com/x',
+      'title': 'X',
+      'boardIds': [a.id],
+      'sharedAt': 1000,
+    });
+    share('2', {
+      'url': 'https://www.example.com/x?utm_source=app',
+      'boardIds': [b.id],
+      'sharedAt': 2000,
+    });
+    await inbox.start(listen: false);
+    expect(store.pins.single.boardIds, [a.id, b.id]);
+    expect(told, [1]);
+  });
+
+  test('uses the picture the share sheet showed, and tidies it away', () async {
+    share('1', {'url': 'https://example.com/x', 'title': 'X', 'sharedAt': 1});
+    File('${dir.path}/group/share/inbox/1.jpg')
+        .writeAsBytesSync(img.encodeJpg(img.Image(width: 40, height: 20)));
+    await inbox.start(listen: false);
+    expect(store.pins.single.imagePath, isNotNull);
+    expect(Directory('${dir.path}/group/share/inbox').listSync(), isEmpty);
+  });
+
+  test('writes suggestions for the extension', () async {
+    final board = store.createBoard('Boats');
+    await inbox.start(listen: false);
+    final json = jsonDecode(
+      File('${dir.path}/group/share/suggest.json').readAsStringSync(),
+    );
+    expect(json['boat'], contains(board.id));
+  });
 
   test('does nothing where there is no App Group', () async {
     final none = ShareInbox(store, containerPath: () async => null);

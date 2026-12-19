@@ -9,8 +9,11 @@ import '../../data/library_store.dart';
 import '../../models/board.dart';
 import '../../models/pin.dart';
 import '../../services/metadata_service.dart';
-import '../widgets/board_glyph.dart';
+import '../../theme.dart';
+import '../boards/board_chips.dart';
+import '../review/review_page.dart' show savedAgo;
 import '../widgets/page_image_option.dart';
+import 'pin_detail_page.dart';
 
 class AddPinSheet extends StatefulWidget {
   const AddPinSheet({super.key, this.board});
@@ -29,6 +32,10 @@ class _AddPinSheetState extends State<AddPinSheet> {
   int? _selectedImage;
   String _lastFetched = '';
   bool _saving = false;
+
+  /// Whether the page couldn't be read, so the pin should try again later.
+  bool _previewFailed = false;
+  late Set<String> _boardIds = {?widget.board?.id};
 
   @override
   void initState() {
@@ -71,15 +78,18 @@ class _AddPinSheetState extends State<AddPinSheet> {
     setState(() => _fetching = true);
     final store = context.read<LibraryStore>();
     PinMetadata metadata;
+    var failed = false;
     try {
       metadata = await store.metadata.fetchMetadata(url);
     } catch (_) {
       // Preview failed; the user can still save without one.
+      failed = true;
       metadata = PinMetadata(domain: url.displayDomain);
     }
     if (!mounted || _lastFetched != normalized) return;
     setState(() {
       _metadata = metadata;
+      _previewFailed = failed;
       _selectedImage = null;
       _fetching = false;
     });
@@ -111,8 +121,11 @@ class _AddPinSheetState extends State<AddPinSheet> {
       title: meta?.title ?? '',
       pageDescription: meta?.description ?? '',
       domain: meta?.domain ?? Uri.parse(normalized).displayDomain,
-      boardIds: [?widget.board?.id],
-      sortOrder: widget.board == null ? 0 : store.nextSortOrder(widget.board!),
+      boardIds: _boardIds.toList(),
+      sortOrder: switch (store.boardById(_boardIds.firstOrNull ?? '')) {
+        final board? => store.nextSortOrder(board),
+        null => 0,
+      },
     );
 
     if (meta != null) {
@@ -122,7 +135,7 @@ class _AddPinSheetState extends State<AddPinSheet> {
           pin.id,
         );
       }
-      pin.metadataFetched = true;
+      pin.metadataFetched = !_previewFailed;
     }
     store.addPin(pin);
 
@@ -146,6 +159,9 @@ class _AddPinSheetState extends State<AddPinSheet> {
     final meta = _metadata;
     final canSave =
         _urlController.text.trim().isNotEmpty && !_fetching && !_saving;
+    final store = context.watch<LibraryStore>();
+    final url = _urlController.text.normalizedUrlString;
+    final saved = url.isValidUrl && !_saving ? store.findSaved(url) : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -169,9 +185,9 @@ class _AddPinSheetState extends State<AddPinSheet> {
                   )
                 : TextButton(
                     onPressed: canSave ? _save : null,
-                    child: const Text(
-                      'Save',
-                      style: TextStyle(fontWeight: FontWeight.w600),
+                    child: Text(
+                      saved == null ? 'Save' : 'Save Again',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                   ),
           ),
@@ -209,6 +225,10 @@ class _AddPinSheetState extends State<AddPinSheet> {
             },
             onSubmitted: (_) => _fetchPreview(),
           ),
+          if (saved != null) ...[
+            const SizedBox(height: 16),
+            _AlreadySaved(pin: saved, boardIds: _boardIds),
+          ],
           if (meta != null && meta.title.isNotEmpty) ...[
             const SizedBox(height: 20),
             Text('Preview', style: theme.textTheme.labelLarge),
@@ -251,16 +271,85 @@ class _AddPinSheetState extends State<AddPinSheet> {
               ),
             ),
           ],
-          if (widget.board != null) ...[
+          if (url.isValidUrl) ...[
             const SizedBox(height: 20),
-            Text('Board', style: theme.textTheme.labelLarge),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: BoardGlyph(widget.board!.boardIcon),
-              title: Text(widget.board!.name),
+            BoardChips(
+              suggested: store.suggestBoards(url, meta?.title ?? ''),
+              selected: _boardIds,
+              onChanged: (ids) => setState(() => _boardIds = ids),
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// Says the link is already in the library, and offers what someone saving
+/// it again probably wants.
+class _AlreadySaved extends StatelessWidget {
+  const _AlreadySaved({required this.pin, required this.boardIds});
+
+  final Pin pin;
+
+  /// Boards picked for the link being added.
+  final Set<String> boardIds;
+
+  @override
+  Widget build(BuildContext context) {
+    final store = context.read<LibraryStore>();
+    final p = PlinkPalette.of(context);
+    final text = Theme.of(context).textTheme;
+    final boards = pin.boardIds
+        .map(store.boardById)
+        .nonNulls
+        .map((b) => b.name)
+        .join(', ');
+    final adds = boardIds.any((id) => !pin.boardIds.contains(id));
+    return Material(
+      color: plinkAccent.withValues(alpha: 0.14),
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Already in Plink', style: text.titleSmall),
+            Text(
+              [
+                if (pin.title.isNotEmpty) pin.title,
+                'Saved ${savedAgo(pin.dateAdded)}',
+                if (boards.isNotEmpty) 'in $boards',
+                if (pin.isArchived) 'archived',
+              ].join(' · '),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: text.bodyMedium?.copyWith(color: p.label),
+            ),
+            Wrap(
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(
+                      builder: (_) => PinDetailPage(pinId: pin.id),
+                    ),
+                  ),
+                  child: const Text('Open It'),
+                ),
+                if (adds || pin.isArchived)
+                  TextButton(
+                    onPressed: () {
+                      store.saveAgain(pin, boardIds);
+                      Navigator.of(context).pop();
+                    },
+                    child: Text(
+                      adds ? 'Add It to These Boards' : 'Move to Library',
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

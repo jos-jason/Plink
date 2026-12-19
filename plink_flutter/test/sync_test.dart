@@ -288,4 +288,54 @@ void main() {
       expect(await reopened.read('sync.state'), '39' * (1 + (39 * 37) % 400));
     },
   );
+
+  test('warns after a day without syncing, until it works again', () async {
+    var now = DateTime(2026, 1, 1, 12);
+    final dir = Directory.systemTemp.createTempSync('plink_sync_alert');
+    _dirs.add(dir);
+    final settings = MemorySyncSettingsStore();
+    final library = await LibraryStore.open(dir.path);
+    PlinkSync make() => PlinkSync(
+      library: library,
+      settings: settings,
+      device: 'd',
+      debounce: const Duration(hours: 1),
+      retryDelay: Duration.zero,
+      appName: app,
+      now: () => now,
+      clientFactory: (url, {auth}) => FakePbClient(server, auth: auth),
+    );
+    var sync = make();
+    await sync.init(background: false);
+    expect(sync.alert, isNull, reason: 'never signed in');
+    await sync.signIn('http://fake.test', 'alice@test.local', 'pw-alice-12345');
+    await sync.syncNow();
+    expect(sync.alert, isNull);
+
+    server.failNextRequests = 1000;
+    now = now.add(const Duration(hours: 3));
+    await sync.syncNow();
+    expect(sync.alert, isNull, reason: 'a short outage is normal');
+
+    now = now.add(const Duration(days: 2));
+    expect(sync.alert, SyncAlert.behind);
+    expect(sync.daysBehind, 2);
+
+    // Remembered across a restart.
+    sync = make();
+    await sync.init(background: false);
+    await sync.syncNow();
+    expect(sync.alert, SyncAlert.behind);
+
+    sync.snoozeAlert();
+    expect(sync.alert, isNull);
+    now = now.add(const Duration(days: 1, hours: 1));
+    expect(sync.alert, SyncAlert.behind);
+
+    server.failNextRequests = 0;
+    await sync.syncNow();
+    expect(sync.alert, isNull);
+    await sync.signOut();
+    expect(sync.alert, isNull, reason: 'signing out is a choice');
+  }, skip: realUrl != null);
 }

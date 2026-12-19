@@ -5,12 +5,14 @@ import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 
 import 'data/library_store.dart';
+import 'data/picture_filler.dart';
 import 'data/share_inbox.dart';
 import 'models/pin.dart';
 import 'sync/plink_sync.dart';
 import 'theme.dart';
 import 'ui/boards/board_picker_dialog.dart';
 import 'ui/app_shell.dart';
+import 'ui/pins/pin_detail_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -20,13 +22,21 @@ Future<void> main() async {
     library: store,
     settings: DeviceSyncSettingsStore(supportDir.path),
   );
-  runApp(PlinkApp(store: store, sync: sync));
+  final filler = PictureFiller(store);
+  runApp(PlinkApp(store: store, sync: sync, filler: filler));
   // Pins saved from other apps' share sheets: the iOS and macOS share
   // extensions' inbox, and Android share intents.
-  unawaited(ShareInbox(store).start());
-  unawaited(AndroidShares(store, onSaved: _offerBoard).start());
+  unawaited(ShareInbox(store, onAlreadySaved: _sayAlreadySaved).start());
+  unawaited(
+    AndroidShares(
+      store,
+      onSaved: _offerBoard,
+      onAlreadySaved: _sayAlreadySaved,
+    ).start(),
+  );
   // In the background: the app works from its local copy while offline.
   unawaited(sync.init());
+  filler.start();
 }
 
 final _navigatorKey = GlobalKey<NavigatorState>();
@@ -52,11 +62,45 @@ void _offerBoard(Pin pin) {
     );
 }
 
+/// After sharing links that were already saved: say why there's no new pin.
+void _sayAlreadySaved(List<Pin> pins) {
+  final one = pins.length == 1 ? pins.single : null;
+  _messengerKey.currentState
+    ?..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        content: Text(
+          one != null
+              ? 'Already in Plink'
+              : '${pins.length} links were already in Plink',
+        ),
+        behavior: SnackBarBehavior.floating,
+        persist: false,
+        action: one == null
+            ? null
+            : SnackBarAction(
+                label: 'Open',
+                onPressed: () => _navigatorKey.currentState?.push(
+                  MaterialPageRoute(
+                    builder: (_) => PinDetailPage(pinId: one.id),
+                  ),
+                ),
+              ),
+      ),
+    );
+}
+
 class PlinkApp extends StatelessWidget {
-  const PlinkApp({super.key, required this.store, required this.sync});
+  const PlinkApp({
+    super.key,
+    required this.store,
+    required this.sync,
+    required this.filler,
+  });
 
   final LibraryStore store;
   final PlinkSync sync;
+  final PictureFiller filler;
 
   @override
   Widget build(BuildContext context) {
@@ -64,6 +108,7 @@ class PlinkApp extends StatelessWidget {
       providers: [
         ChangeNotifierProvider.value(value: store),
         ChangeNotifierProvider.value(value: sync),
+        ChangeNotifierProvider.value(value: filler),
       ],
       child: MaterialApp(
         title: 'Plink',

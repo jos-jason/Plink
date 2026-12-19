@@ -264,6 +264,14 @@ class LibrarySyncSource extends SyncSource {
       data['isCustomImage'] = loser.data!['isCustomImage'];
     }
     data['favicon'] ??= loser.data!['favicon'];
+    // Details the app fetched on one device aren't lost to an edit on the
+    // other.
+    for (final key in ['title', 'pageDescription', 'domain']) {
+      if ((data[key] as String? ?? '').isEmpty) data[key] = loser.data![key];
+    }
+    data['metadataFetched'] =
+        data['metadataFetched'] == true ||
+        loser.data!['metadataFetched'] == true;
     if (!data.containsKey('isFavorite')) {
       // The newer edit came from a Plink without these; see _pinFrom.
       for (final key in ['isFavorite', 'archivedAt', 'reviewedAt']) {
@@ -293,6 +301,15 @@ enum SyncStatus {
   error,
 }
 
+/// A sync problem worth interrupting for.
+enum SyncAlert {
+  /// The server no longer accepts this device's login.
+  signInAgain,
+
+  /// Nothing has synced for [PlinkSync.behindAfter], and it's still failing.
+  behind,
+}
+
 /// Plink's sync with the NAS: sign-in, status, and when to sync.
 class PlinkSync extends ChangeNotifier {
   PlinkSync({
@@ -303,8 +320,11 @@ class PlinkSync extends ChangeNotifier {
     this.period = const Duration(minutes: 5),
     this.retryDelay = const Duration(seconds: 2),
     this.appName = app,
+    this.behindAfter = const Duration(days: 1),
+    DateTime Function()? now,
     PbClient Function(String url, {PbAuth? auth})? clientFactory,
-  }) : _newClient = clientFactory ?? _defaultClient {
+  }) : _newClient = clientFactory ?? _defaultClient,
+       _now = now ?? DateTime.now {
     engine = NasSync(
       client: _newClient('http://localhost/'),
       app: appName,
@@ -329,6 +349,10 @@ class PlinkSync extends ChangeNotifier {
   final Duration period;
   final Duration retryDelay;
   final String appName;
+
+  /// How long without a sync before the user should hear about it.
+  final Duration behindAfter;
+  final DateTime Function() _now;
   final PbClient Function(String url, {PbAuth? auth}) _newClient;
   late final NasSync engine;
 
@@ -341,6 +365,41 @@ class PlinkSync extends ChangeNotifier {
   /// What went wrong, or a problem from the last sync.
   String? message;
   DateTime? lastSynced;
+
+  /// What the time since the last sync is counted from: [lastSynced], or
+  /// when this device was first seen signed in without one.
+  DateTime? _countFrom;
+  bool _lastAttemptFailed = false;
+  bool _loginLost = false;
+  DateTime? _snoozedUntil;
+
+  SyncAlert? get alert {
+    final snoozed = _snoozedUntil;
+    if (snoozed != null && _now().isBefore(snoozed)) return null;
+    if (_loginLost) return SyncAlert.signInAgain;
+    final from = _countFrom;
+    if (!signedIn || !_lastAttemptFailed || from == null) return null;
+    return _now().difference(from) >= behindAfter ? SyncAlert.behind : null;
+  }
+
+  /// Whole days since the last sync.
+  int get daysBehind =>
+      _countFrom == null ? 0 : _now().difference(_countFrom!).inDays;
+
+  /// Hides [alert] for a day.
+  void snoozeAlert() {
+    _snoozedUntil = _now().add(const Duration(days: 1));
+    unawaited(_writeTime('sync.snooze', _snoozedUntil));
+    notifyListeners();
+  }
+
+  Future<DateTime?> _readTime(String key) async {
+    final ms = int.tryParse(await settings.read(key) ?? '');
+    return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
+  Future<void> _writeTime(String key, DateTime? time) =>
+      settings.write(key, time?.millisecondsSinceEpoch.toString());
 
   Timer? _debounceTimer;
   Timer? _periodic;
@@ -360,6 +419,9 @@ class PlinkSync extends ChangeNotifier {
   /// Restores a saved login and starts syncing. Call once at startup.
   Future<void> init({bool background = true}) async {
     url = await settings.read('sync.url');
+    lastSynced = await _readTime('sync.last');
+    _countFrom = lastSynced ?? await _readTime('sync.since');
+    _snoozedUntil = await _readTime('sync.snooze');
     final saved = await settings.readSecret('sync.auth');
     if (url != null && saved != null) {
       engine.client = _newClient(
@@ -367,7 +429,13 @@ class PlinkSync extends ChangeNotifier {
         auth: PbAuth.fromJson(jsonDecode(saved) as Map<String, dynamic>),
       );
       status = SyncStatus.idle;
+      if (_countFrom == null) {
+        _countFrom = _now();
+        await _writeTime('sync.since', _countFrom);
+      }
       notifyListeners();
+    } else if (await settings.read('sync.lost') != null) {
+      _showLoginLost();
     }
     if (background) {
       _periodic = Timer.periodic(period, (_) => syncNow());
@@ -409,6 +477,10 @@ class PlinkSync extends ChangeNotifier {
       await _retryOnce(() => client.signIn(email.trim(), password)),
     );
     await settings.write('sync.url', cleaned);
+    await settings.write('sync.lost', null);
+    _loginLost = false;
+    _countFrom = _now();
+    await _writeTime('sync.since', _countFrom);
     url = cleaned;
     engine.client = client;
     status = SyncStatus.idle;
@@ -421,6 +493,8 @@ class PlinkSync extends ChangeNotifier {
   Future<void> signOut() async {
     engine.client.auth = null;
     await settings.writeSecret('sync.auth', null);
+    await settings.write('sync.lost', null);
+    _loginLost = false;
     status = SyncStatus.off;
     message = null;
     notifyListeners();
@@ -428,6 +502,12 @@ class PlinkSync extends ChangeNotifier {
 
   Future<void> _lostLogin() async {
     await signOut();
+    await settings.write('sync.lost', 'yes');
+    _showLoginLost();
+  }
+
+  void _showLoginLost() {
+    _loginLost = true;
     status = SyncStatus.error;
     message =
         'Your sign-in expired or was removed. Sign in again to keep syncing.';
@@ -470,19 +550,23 @@ class PlinkSync extends ChangeNotifier {
       ]);
       final report = await _retryOnce(engine.sync);
       status = SyncStatus.idle;
-      lastSynced = DateTime.now();
+      _lastAttemptFailed = false;
+      lastSynced = _countFrom = _now();
+      await _writeTime('sync.last', lastSynced);
       message = report.problems.isEmpty
           ? null
           : 'Some pins could not be sent: ${report.problems.join('; ')}';
     } on PbException catch (e) {
       if (e.isAuth) return _lostLogin();
       status = SyncStatus.error;
+      _lastAttemptFailed = true;
       message = e.message;
     } on StateError {
       status = SyncStatus.off;
     } catch (e) {
       // Socket, TLS and timeout errors: most likely Tailscale is off or the NAS is down.
       status = SyncStatus.offline;
+      _lastAttemptFailed = true;
       message = 'Could not reach the server. Is Tailscale on?';
     }
     notifyListeners();

@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../data/library_store.dart';
+import '../../data/picture_filler.dart';
 import '../../sync/plink_sync.dart';
 import '../../theme.dart';
 import '../widgets/common.dart';
+import 'duplicates_page.dart';
 import 'sync_page.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -101,6 +103,8 @@ class SettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final store = context.watch<LibraryStore>();
     final sync = context.watch<PlinkSync>();
+    final filler = context.watch<PictureFiller>();
+    final missing = store.missingPictures.length;
     final p = PlinkPalette.of(context);
 
     return LargeTitlePage(
@@ -122,6 +126,27 @@ class SettingsPage extends StatelessWidget {
                         title: 'Boards',
                         value: '${store.boards.length}',
                       ),
+                      GroupedRow(
+                        title: 'Duplicates',
+                        value: '${store.duplicates.length}',
+                        chevron: true,
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const DuplicatesPage(),
+                          ),
+                        ),
+                      ),
+                      if (filler.isSupported && missing > 0)
+                        GroupedRow(
+                          title: 'Missing Pictures',
+                          value: '$missing',
+                          subtitle: !store.fillPictures
+                              ? 'Paused. Tap to find them while Plink is open.'
+                              : filler.waitingForWifi
+                              ? 'Waiting for Wi-Fi. Tap to pause.'
+                              : 'Finding them while Plink is open. Tap to pause.',
+                          onTap: () => store.fillPictures = !store.fillPictures,
+                        ),
                     ],
                   ),
                   GroupedSection(
@@ -160,7 +185,7 @@ class SettingsPage extends StatelessWidget {
                   const GroupedSection(
                     header: 'About',
                     children: [
-                      GroupedRow(title: 'Version', value: '1.2.0'),
+                      GroupedRow(title: 'Version', value: '1.3.0'),
                       GroupedRow(title: 'App', value: 'Plink'),
                     ],
                   ),

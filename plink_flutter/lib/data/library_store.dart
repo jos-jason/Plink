@@ -9,9 +9,12 @@ import '../constants.dart';
 import '../models/board.dart';
 import '../models/pin.dart';
 import '../services/backup_service.dart';
+import '../services/board_suggester.dart';
 import '../services/image_storage.dart';
+import '../services/link_key.dart';
 import '../services/metadata_service.dart';
 import '../services/serial_writer.dart';
+import '../services/system_preview.dart';
 
 /// A local edit to one pin or board, reported so sync can send it.
 typedef LibraryChange = ({
@@ -20,6 +23,9 @@ typedef LibraryChange = ({
   bool deleted,
   DateTime modified,
 });
+
+/// What became of looking up a page.
+enum FetchResult { done, gone, unavailable, busy }
 
 enum ReviewChoice { keep, archive, favorite }
 
@@ -270,53 +276,213 @@ class LibraryStore extends ChangeNotifier {
     return true;
   }
 
+  /// Pins that couldn't be fetched this time (offline, or refused by the
+  /// site). They're left unfetched, and tried again after a restart.
+  final Set<String> _tried = {};
+
   /// Fetches title, image and favicon for a pin that hasn't been fetched yet.
   /// Safe to call repeatedly; concurrent calls for one pin are coalesced.
   Future<void> ensureMetadata(Pin pin) async {
-    if (pin.metadataFetched || !_fetching.add(pin.id)) return;
+    if (pin.metadataFetched || _tried.contains(pin.id)) return;
+    await _fetch(pin);
+  }
+
+  /// Fetches again, replacing what was fetched before (but never an image
+  /// the user chose). Nothing is lost if it fails, which returns false.
+  Future<bool> refreshMetadata(Pin pin) async =>
+      await _fetch(pin, replace: true) == FetchResult.done;
+
+  Future<FetchResult> _fetch(
+    Pin pin, {
+    bool replace = false,
+    bool background = false,
+  }) async {
+    if (!_fetching.add(pin.id)) return FetchResult.busy;
+    if (!background) notifyListeners();
+    PinMetadata? meta;
+    var gone = false;
     try {
       final url = pin.url;
-      if (url == null) return;
-      final meta = await _metadata.fetchMetadata(url);
-      if (pin.title.isEmpty) pin.title = meta.title;
-      if (pin.pageDescription.isEmpty) pin.pageDescription = meta.description;
-      if (pin.domain.isEmpty) pin.domain = meta.domain;
-      if (meta.imageData != null && !pin.isCustomImage) {
-        final saved = await images.saveImage(meta.imageData!, pin.id);
-        if (saved != null) {
-          pin
-            ..imagePath = saved.filename
-            ..imageAspectRatio = saved.aspectRatio;
-        }
+      if (url == null) {
+        gone = true;
+      } else {
+        meta = await _metadata.fetchMetadata(url, background: background);
       }
-      if (meta.faviconData != null && pin.faviconPath == null) {
-        pin.faviconPath = await images.saveFavicon(meta.faviconData!, pin.id);
-      }
-    } catch (e) {
-      debugPrint('Metadata fetch failed for ${pin.urlString}: $e');
-    } finally {
-      // Mark as fetched even on failure to avoid retry loops.
-      pin.metadataFetched = true;
+    } on MeteredNetworkException {
       _fetching.remove(pin.id);
-      if (_pins.contains(pin)) updatePin(pin);
+      rethrow;
+    } on PageGoneException {
+      gone = true;
+    } catch (e) {
+      debugPrint('Metadata fetch failed for ${pin.domain}: $e');
+    }
+    _fetching.remove(pin.id);
+
+    // Sync may have replaced or removed the pin meanwhile.
+    final current = pinById(pin.id);
+    if (current == null) return FetchResult.done;
+    if (meta == null && !gone) {
+      _tried.add(pin.id);
+      notifyListeners();
+      return FetchResult.unavailable;
+    }
+    if (meta != null) await _apply(current, meta, replace: replace);
+    current.metadataFetched = true;
+    if (current.imagePath == null) {
+      _noPicture.add(current.id);
+    } else {
+      _noPicture.remove(current.id);
+    }
+    _filled(current);
+    return gone ? FetchResult.gone : FetchResult.done;
+  }
+
+  Future<void> _apply(Pin pin, PinMetadata meta, {bool replace = false}) async {
+    if (pin.title.isEmpty || MetadataService.isRefusalTitle(pin.title)) {
+      pin.title = meta.title;
+    }
+    if (pin.pageDescription.isEmpty) pin.pageDescription = meta.description;
+    if (pin.domain.isEmpty) pin.domain = meta.domain;
+    if (meta.imageData != null &&
+        !pin.isCustomImage &&
+        (replace || pin.imagePath == null)) {
+      final saved = await images.saveImage(meta.imageData!, pin.id);
+      if (saved != null) {
+        final old = pin.imagePath;
+        pin
+          ..imagePath = saved.filename
+          ..imageAspectRatio = saved.aspectRatio;
+        if (old != saved.filename) await images.delete(old);
+      }
+    }
+    if (meta.faviconData != null && pin.faviconPath == null) {
+      pin.faviconPath = await images.saveFavicon(meta.faviconData!, pin.id);
     }
   }
 
-  /// Clears fetched (non-custom) images and refetches.
-  Future<void> refreshMetadata(Pin pin) async {
-    if (!pin.isCustomImage) {
-      await images.delete(pin.imagePath);
-      pin
-        ..imagePath = null
-        ..imageAspectRatio = 1.5;
-    }
-    await images.delete(pin.faviconPath);
-    pin
-      ..faviconPath = null
-      ..metadataFetched = false;
+  /// Records details Plink filled in by itself. The pin counts as barely
+  /// newer than it was, so an edit the user made on another device, even
+  /// one from before this, still wins when the two meet.
+  void _filled(Pin pin) {
+    pin.dateModified = pin.dateModified.add(const Duration(milliseconds: 1));
     _changed();
-    await ensureMetadata(pin);
+    _pinChanged(pin);
   }
+
+  // MARK: Missing pictures
+
+  /// Pins whose page turned out to have no picture. Kept on this device.
+  final Set<String> _noPicture = {};
+
+  bool get fillPictures => _fillPictures;
+  bool _fillPictures = true;
+
+  set fillPictures(bool on) {
+    _fillPictures = on;
+    _changed();
+  }
+
+  /// Pins with no picture that are still worth trying, library first.
+  List<Pin> get missingPictures => [
+    for (final pin in [...activePins, ...archivedPins])
+      if (pin.imagePath == null &&
+          !pin.isCustomImage &&
+          !_noPicture.contains(pin.id) &&
+          !_tried.contains(pin.id))
+        pin,
+  ];
+
+  /// Looks for a picture for [pin] without disturbing anything. Throws
+  /// [MeteredNetworkException] when it should wait for Wi-Fi.
+  Future<FetchResult> fillPicture(Pin pin) => _fetch(pin, background: true);
+
+  // MARK: Duplicates
+
+  /// A saved pin for the same page as [url], however it was shared; one in
+  /// the library rather than the archive, if both exist.
+  Pin? findSaved(String url) {
+    final key = linkKey(url);
+    final same = _pins.where((p) => linkKey(p.urlString) == key).toList();
+    return same.where((p) => !p.isArchived).firstOrNull ?? same.firstOrNull;
+  }
+
+  /// Saving a link that's already here: files [pin] under [boardIds] too,
+  /// and brings it back from the archive.
+  void saveAgain(Pin pin, Iterable<String> boardIds) {
+    final added = boardIds.where((id) => !pin.boardIds.contains(id)).toList();
+    if (added.isEmpty && !pin.isArchived) return;
+    pin
+      ..boardIds = [...pin.boardIds, ...added]
+      ..archivedAt = null;
+    updatePin(pin);
+  }
+
+  /// Sets of pins that save the same page, oldest first within each.
+  List<List<Pin>> get duplicates => _duplicates ??= _findDuplicates();
+  List<List<Pin>>? _duplicates;
+
+  List<List<Pin>> _findDuplicates() {
+    final byKey = <String, List<Pin>>{};
+    for (final pin in pins.reversed) {
+      byKey.putIfAbsent(linkKey(pin.urlString), () => []).add(pin);
+    }
+    return [
+      for (final group in byKey.values)
+        if (group.length > 1) group,
+    ];
+  }
+
+  /// Combines pins for the same page into one, keeping every board and
+  /// note, and the best picture and title. Returns the pin that's left.
+  Future<Pin> mergeDuplicates(List<Pin> group) async {
+    int worth(Pin p) => p.isCustomImage && p.imagePath != null
+        ? 2
+        : p.imagePath != null
+        ? 1
+        : 0;
+    final ranked = group.toList()
+      ..sort((a, b) {
+        final order = worth(b).compareTo(worth(a));
+        return order != 0 ? order : a.dateAdded.compareTo(b.dateAdded);
+      });
+    final keep = ranked.first;
+    final others = ranked.skip(1).toList();
+    for (final other in others) {
+      if (keep.title.isEmpty) keep.title = other.title;
+      if (keep.pageDescription.isEmpty) {
+        keep.pageDescription = other.pageDescription;
+      }
+      final note = other.notes.trim();
+      if (note.isNotEmpty && !keep.notes.contains(note)) {
+        keep.notes = keep.notes.trim().isEmpty
+            ? note
+            : '${keep.notes.trim()}\n\n$note';
+      }
+      if (other.dateAdded.isBefore(keep.dateAdded)) {
+        keep.dateAdded = other.dateAdded;
+      }
+    }
+    keep
+      ..boardIds = {for (final p in ranked) ...p.boardIds}.toList()
+      ..isFavorite = ranked.any((p) => p.isFavorite)
+      ..archivedAt = ranked.every((p) => p.isArchived) ? keep.archivedAt : null;
+    updatePin(keep);
+    for (final other in others) {
+      await deletePin(other);
+    }
+    return keep;
+  }
+
+  // MARK: Suggested boards
+
+  BoardSuggester? _suggester;
+
+  /// Learned from the library as it is now; relearned after changes.
+  BoardSuggester get suggester =>
+      _suggester ??= BoardSuggester.learn(_pins, _boards);
+
+  List<Board> suggestBoards(String url, String title, {int max = 4}) =>
+      suggester.suggest(url, title, max: max).map(boardById).nonNulls.toList();
 
   // MARK: Boards
 
@@ -463,6 +629,8 @@ class LibraryStore extends ChangeNotifier {
       _boards.addAll((json['boards'] as List).map((b) => Board.fromJson(b)));
       _pins.addAll((json['pins'] as List).map((p) => Pin.fromJson(p)));
       _reviewAfterDays = json['reviewAfterDays'] as int? ?? _reviewAfterDays;
+      _fillPictures = json['fillPictures'] as bool? ?? true;
+      _noPicture.addAll((json['noPicture'] as List? ?? []).cast<String>());
       if ((json['version'] as int? ?? 1) < _fileVersion) {
         _upgradeFrom(json['version'] as int? ?? 1);
       }
@@ -476,6 +644,8 @@ class LibraryStore extends ChangeNotifier {
   }
 
   void _changed() {
+    _suggester = null;
+    _duplicates = null;
     notifyListeners();
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 300), save);
@@ -493,6 +663,8 @@ class LibraryStore extends ChangeNotifier {
     final json = jsonEncode({
       'version': _fileVersion,
       'reviewAfterDays': _reviewAfterDays,
+      'fillPictures': _fillPictures,
+      'noPicture': _noPicture.where((id) => pinById(id) != null).toList(),
       'boards': _boards.map((b) => b.toJson()).toList(),
       'pins': _pins.map((p) => p.toJson()).toList(),
     });

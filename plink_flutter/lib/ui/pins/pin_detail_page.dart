@@ -48,6 +48,13 @@ class _PinDetailPageState extends State<PinDetailPage> {
     });
   }
 
+  Future<void> _refresh(Pin pin) async {
+    final ok = await context.read<LibraryStore>().refreshMetadata(pin);
+    if (!ok && mounted) {
+      showSnack(context, 'The page couldn’t be read. Nothing was changed.');
+    }
+  }
+
   Future<void> _changeImage(Pin pin) async {
     final store = context.read<LibraryStore>();
     final files = await FilePicker.pickFiles(type: FileType.image);
@@ -131,7 +138,7 @@ class _PinDetailPageState extends State<PinDetailPage> {
                   child: const Text('Choose from Photos'),
                 ),
                 PopupMenuItem(
-                  onTap: () => store.refreshMetadata(pin),
+                  onTap: () => _refresh(pin),
                   child: const Text('Refresh Metadata'),
                 ),
                 PopupMenuItem(

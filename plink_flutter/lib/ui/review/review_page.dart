@@ -542,7 +542,6 @@ class _Stamp extends StatelessWidget {
 }
 
 /// "today", "3 weeks ago", "10 months ago".
-@visibleForTesting
 String savedAgo(DateTime date, {DateTime? now}) {
   final days = (now ?? DateTime.now()).difference(date).inDays;
   String ago(int n, String unit) => '$n $unit${n == 1 ? '' : 's'} ago';

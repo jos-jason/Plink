@@ -14,15 +14,37 @@ Future<void> showBoardPicker(BuildContext context, Pin pin) => showDialog<void>(
   ),
 );
 
-class _BoardPicker extends StatelessWidget {
+class _BoardPicker extends StatefulWidget {
   const _BoardPicker({required this.pin});
 
   final Pin pin;
 
   @override
+  State<_BoardPicker> createState() => _BoardPickerState();
+}
+
+class _BoardPickerState extends State<_BoardPicker> {
+  /// Fixed when the picker opens, so ticking a board doesn't reshuffle it.
+  late final List<String> _suggested = [
+    for (final b in context.read<LibraryStore>().suggestBoards(
+      widget.pin.urlString,
+      widget.pin.title,
+      max: 6,
+    ))
+      if (!widget.pin.boardIds.contains(b.id)) b.id,
+  ].take(3).toList();
+
+  @override
   Widget build(BuildContext context) {
     final store = context.watch<LibraryStore>();
-    final boards = store.boards;
+    // Looked up by ID: a sync may have replaced it while this is open.
+    final pin = store.pinById(widget.pin.id) ?? widget.pin;
+    final suggested = _suggested.map(store.boardById).nonNulls.toList();
+    final boards = [
+      ...suggested,
+      for (final b in store.boards)
+        if (!_suggested.contains(b.id)) b,
+    ];
     return AlertDialog(
       title: const Text('Add to Board'),
       contentPadding: const EdgeInsets.symmetric(vertical: 12),
@@ -35,6 +57,9 @@ class _BoardPicker extends StatelessWidget {
               CheckboxListTile(
                 secondary: BoardGlyph(board.boardIcon),
                 title: Text(board.name),
+                subtitle: suggested.contains(board)
+                    ? const Text('Suggested')
+                    : null,
                 value: pin.boardIds.contains(board.id),
                 onChanged: (checked) {
                   final ids = pin.boardIds.toSet();
